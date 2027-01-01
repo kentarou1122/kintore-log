@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#e9eff0" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#10191d" media="(prefers-color-scheme: dark)">
+<title>筋トレログ</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <a href="./" style="color:inherit">‹ ホーム</a><h1 id="title"></h1>
+  <button id="sync" class="sync" type="button"></button>
+</header>
+<main id="view"></main>
+<nav class="tabs" id="tabs" aria-label="画面の切り替え"></nav>
+<dialog id="dialog"></dialog>
+<div id="toast" class="toast" role="status" hidden></div>
+<script type="module" src="ui.js"></script>
+</body>
+</html>
