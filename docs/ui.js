@@ -132,7 +132,7 @@ function todayView() {
   const names = last && [...new Set(on('workout_sets', last.date).map((s) => s.exercise))];
   const todayBody = C.latest(on('body', state.today));
   return `
-    ${S.status().connected ? '' : '<p class="notice">記録はこのスマホの中だけにあります。<button class="link" data-do="tab" data-v="settings">スプレッドシートにつなぐ</button></p>'}
+    ${S.status().linked ? '' : '<p class="notice">記録はこのスマホの中だけにあります。<button class="link" data-do="tab" data-v="settings">スプレッドシートにつなぐ</button></p>'}
     <section class="card">${goal('たんぱく質', t.protein, goals.protein, 'g', true)}${goal('カロリー', t.kcal, goals.kcal, 'kcal')}
       <p class="sub">脂質 ${n(t.fat)}g　炭水化物 ${n(t.carbs)}g${goals.protein ? '' : '<br>体重を記録すると、たんぱく質の目安が出ます'}</p></section>
     <section class="card">${act?.steps != null ? goal('歩数', act.steps, goals.steps, '歩') : '<div>歩数</div><p class="sub">今日の歩数はまだ届いていません</p>'}
@@ -301,11 +301,9 @@ function hideCursor(e) {
 function settingsView() {
   const st = S.status(), g = S.get('settings', 'main') || {}, w = C.latest(S.all('body'))?.weight, i = state.steps;
   return `<section class="card"><h2 style="margin-top:0">スプレッドシート</h2>
-      <p>${st.connected ? `接続済み${st.lastSync ? `（最終同期 ${new Date(st.lastSync).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}）` : ''}` : '未接続'}${st.pending ? `　未送信 ${st.pending}件` : ''}</p>
+      <p>${st.linked ? `ホームで同期${st.lastSync ? `（最終同期 ${new Date(st.lastSync).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}）` : ''}` : '未接続'}${st.pending ? `　未送信 ${st.pending}件` : ''}</p>
       ${st.error ? `<p class="notice">${h(st.error)}</p>` : ''}
-      <form id="connect"><label class="field"><span>接続コード${st.connected ? '（つなぎ直す時だけ）' : ''}</span><input name="code" type="password" autocomplete="off"></label><button class="btn wide ${st.connected ? '' : 'primary'}">接続する</button></form>
-      ${st.connected ? '<div class="actions"><button class="btn" data-do="check">連携を確認</button><button class="btn" data-do="refetch">シートから読み直す</button></div>' : ''}
-      ${i ? `<p class="sub">Gemini：${i.gemini ? 'キー設定済み' : 'キー未設定'}<br>歩数：${i.steps ? `${new Date(i.steps.at).toLocaleString('ja-JP')}　${h(i.steps.message)}` : 'まだ届いていません'}</p>` : ''}</section>
+      <a class="btn wide primary" href="./#settings">ホームの設定でGoogle連携</a></section>
     <section class="card"><h2 style="margin-top:0">1日の目標</h2><form id="goals">
       <label class="field"><span>カロリー (kcal)</span><input name="kcal" inputmode="numeric" value="${h(g.kcal)}"></label>
       <label class="field"><span>たんぱく質 (g)　空欄なら体重×1.6g${w ? `＝${Math.round(w * 1.6)}g` : ''}</span><input name="protein" inputmode="numeric" value="${h(g.protein)}"></label>
@@ -390,8 +388,6 @@ const actions = {
 
   range: (d) => { state.range = Number(d.v); render(); },
   openDay: (d) => { state.day = state.day === d.id ? null : d.id; render(); },
-  async check() { state.steps = await S.ping(); render(); toast('接続できています'); },
-  async refetch() { await S.refetch(); render(); const e = S.status().error; toast(e || 'シートの内容を読み直しました'); },
 };
 
 const submits = {
@@ -406,12 +402,6 @@ const submits = {
     const o = { id: 'main' };
     for (const k of ['kcal', 'protein', 'steps']) { o[k] = C.parseNum(f[k].value); if (o[k] === undefined) throw new Error('目標は0以上の数字で入力してください'); }
     await S.save('settings', o); render(); toast('目標を保存しました');
-  },
-  async connect(f) {
-    const c = C.decodeConnection(f.code.value);
-    if (!c) throw new Error('接続コードが正しくありません。全体をコピーできているか確かめてください');
-    toast('接続しています…');
-    state.steps = await S.connect(c); render(); toast(S.status().error || 'つながりました');
   },
 };
 

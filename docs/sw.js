@@ -1,7 +1,7 @@
 // 画面のファイルを端末に置き、圏外でも開けるようにする。
 // docs/ の中身を変えたら VERSION も変えること（変えないとスマホに届かない）。
-const VERSION = 'v2-1';
-const FILES = ['./', 'details.html', 'mobile.css', 'goblet.js', 'workout.js', 'food.js', 'metrics.js', 'review.js', 'coach.js', 'activities.js', 'stretch.js', 'preferences.js', 'forms.js', 'records.js', 'main.js', 'index.html', 'app.css', 'core.js', 'store.js', 'ui.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
+const VERSION = 'v3-oauth-1';
+const FILES = ['./', 'columns.js','sheets.js','google.js', 'details.html', 'mobile.css', 'goblet.js', 'workout.js', 'food.js', 'metrics.js', 'review.js', 'coach.js', 'activities.js', 'stretch.js', 'preferences.js', 'forms.js', 'records.js', 'main.js', 'index.html', 'app.css', 'core.js', 'store.js', 'ui.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
 const CACHE = `kintore-${VERSION}`;
 
 self.addEventListener('install', (e) => {
