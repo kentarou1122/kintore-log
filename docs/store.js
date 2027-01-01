@@ -1,14 +1,27 @@
 // スマホ内の保存（IndexedDB）と、スプレッドシートとの同期
-import { DEFAULT_EXERCISES, acceptRemote } from './core.js';
+import * as G from './google.js';
+import { exchange } from './sheets.js';
+import { DEFAULT_EXERCISES } from './core.js';
 
-const BATCH = 200;
+const BATCH = 30;
 const records = new Map(); // "表:id" → 記録
-const meta = {};           // 接続先、同期位置など
-let checkedUrl, db, syncing = null, again = false, timer;
+const meta = {}; // 接続先、同期位置など
+let db,
+  syncing = null,
+  again = false,
+  timer;
 const listeners = new Set();
 
-const wait = (req) => new Promise((ok, ng) => { req.onsuccess = () => ok(req.result); req.onerror = () => ng(req.error); });
-const done = (tx) => new Promise((ok, ng) => { tx.oncomplete = () => ok(); tx.onerror = tx.onabort = () => ng(tx.error); });
+const wait = (req) =>
+  new Promise((ok, ng) => {
+    req.onsuccess = () => ok(req.result);
+    req.onerror = () => ng(req.error);
+  });
+const done = (tx) =>
+  new Promise((ok, ng) => {
+    tx.oncomplete = () => ok();
+    tx.onerror = tx.onabort = () => ng(tx.error);
+  });
 const keyOf = (r) => `${r.table}:${r.id}`;
 
 export async function open() {
@@ -20,12 +33,29 @@ export async function open() {
   db = await wait(req);
   const tx = db.transaction(['records', 'meta']);
   const [rows, keys, vals] = await Promise.all([
-    wait(tx.objectStore('records').getAll()), wait(tx.objectStore('meta').getAllKeys()), wait(tx.objectStore('meta').getAll())]);
+    wait(tx.objectStore('records').getAll()),
+    wait(tx.objectStore('meta').getAllKeys()),
+    wait(tx.objectStore('meta').getAll()),
+  ]);
   rows.forEach((r) => records.set(r.key, r));
-  keys.forEach((k, i) => { meta[k] = vals[i]; });
+  keys.forEach((k, i) => {
+    meta[k] = vals[i];
+  });
+  const migrate = rows.filter((r) => !r.op);
+  if (migrate.length) await put(migrate.map((r) => ({ ...r, dirty: true, op: crypto.randomUUID() })));
+  if (meta.url || meta.token) await setMeta({ url: null, token: null, error: '' });
   if (!meta.seeded) {
     // updated_at を最小にして、以前の端末で直した種目を上書きしないようにする
-    await put(DEFAULT_EXERCISES.map((e) => ({ ...e, table: 'exercises', updated_at: 1, deleted: false, dirty: true })));
+    await put(
+      DEFAULT_EXERCISES.map((e) => ({
+        ...e,
+        table: 'exercises',
+        updated_at: 1,
+        op: crypto.randomUUID(),
+        deleted: false,
+        dirty: true,
+      })),
+    );
     await setMeta({ seeded: true });
   }
   navigator.storage?.persist?.();
@@ -47,9 +77,11 @@ async function setMeta(values) {
 }
 
 export const all = (table) => [...records.values()].filter((r) => r.table === table && !r.deleted);
-export const get = (table, id) => { const r = records.get(`${table}:${id}`); return r && !r.deleted ? r : undefined; };
+export const get = (table, id) => {
+  const r = records.get(`${table}:${id}`);
+  return r && !r.deleted ? r : undefined;
+};
 export const pending = () => [...records.values()].filter((r) => r.dirty).length;
-export const status = () => ({ connected: !!meta.url, syncing: !!syncing, pending: pending(), lastSync: meta.lastSync, error: meta.error || '' });
 export const onChange = (fn) => listeners.add(fn);
 const notify = (kind) => listeners.forEach((fn) => fn(kind));
 
@@ -60,105 +92,152 @@ export async function save(table, ...rows) {
 // 1操作に伴う設定・セット・日別記録を同じトランザクションで更新する。
 export async function commit(rows) {
   const now = Date.now();
-  await put(rows.map((r) => {
-    const table = r.table;
-    const id = r.id || crypto.randomUUID();
-    const old = records.get(`${table}:${id}`);
-    // 端末の時計が戻っていても、必ず直前の版より新しくする
-    return { ...old, ...r, id, table, deleted: false, ...(r.deleted ? { deleted: true } : {}), dirty: true, updated_at: Math.max(now, (old?.updated_at || 0) + 1) };
-  }));
+  await put(
+    rows.map((r) => {
+      const table = r.table;
+      const id = r.id || crypto.randomUUID();
+      const old = records.get(`${table}:${id}`);
+      // 端末の時計が戻っていても、必ず直前の版より新しくする
+      return {
+        ...old,
+        ...r,
+        id,
+        table,
+        op: crypto.randomUUID(),
+        deleted: false,
+        ...(r.deleted ? { deleted: true } : {}),
+        dirty: true,
+        updated_at: Math.max(now, (old?.updated_at || 0) + 1),
+      };
+    }),
+  );
   scheduleSync();
 }
 export const remove = (table, id) => save(table, { id, deleted: true });
 export const restore = (table, id) => save(table, { id });
 
-/* ---------- 通信 ---------- */
-
-const MESSAGES = {
-  auth: '合言葉が違います。接続コードを貼り直してください',
-  no_key: 'Apps ScriptにGEMINI_API_KEYが設定されていません',
-  quota: 'Geminiの無料枠の上限です。時間をおくか、手入力してください',
-  bad_answer: 'AIの答えを読み取れませんでした。もう一度試すか、手入力してください',
-  gemini: 'Geminiでエラーが起きました。APIキーとモデル名を確認してください',
-  too_large: '写真が大きすぎます',
-  offline: '通信できません。電波のある所でもう一度試してください',
-};
-
-export async function api(action, data = {}, conn = meta) {
-  if (!conn.url) throw new Error('スプレッドシートに未接続です。設定画面で接続してください');
-  let json;
+export const status = () => ({
+  ai: false,
+  connected: G.active(),
+  linked: !!meta.sheet,
+  syncing: !!syncing,
+  pending: pending(),
+  lastSync: meta.lastSync,
+  error: meta.error || (meta.sheet && !G.active() ? 'Googleの再認証待ち' : ''),
+});
+export const prepare = () => G.prepare(!meta.sheet);
+export function pause() {
+  if (syncing) return;
+  G.stop();
+  notify('status');
+}
+export async function login(client, key) {
+  if (syncing || G.active()) return;
+  const first = !meta.sheet;
+  client = meta.client || client.trim();
+  const id = await G.authorize(client, meta.sheet, key.trim(), () => notify('status'));
   try {
-    // text/plain にすると事前確認の通信が不要になり、Apps Scriptで受け取れる
-    const res = await fetch(conn.url, {
-      method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ ...data, action, token: conn.token }), signal: AbortSignal.timeout(90000),
-    });
-    json = await res.json();
-  } catch { throw new Error(MESSAGES.offline); }
-  if (!json.ok) throw new Error((MESSAGES[json.error] || 'エラーが起きました') + (json.message ? `（${json.message}）` : ''));
-  return json;
+    if (first) {
+      await exchange(id, [], G.request, async (name) => {
+        if (
+          !confirm(
+            '非公開の「' +
+              name +
+              '」（自分が所有）と、この端末の記録・設定を同期します。編集前・削除前の履歴もシートに残ります。続けますか？',
+          )
+        )
+          throw Error('同期を中止しました。');
+        const tx = db.transaction('meta', 'readwrite');
+        tx.objectStore('meta').add(id, 'sheet');
+        tx.objectStore('meta').put(client, 'client');
+        await done(tx);
+        Object.assign(meta, { sheet: id, client });
+      });
+    }
+    await sync();
+  } catch (e) {
+    G.stop();
+    throw e;
+  }
 }
-
-export async function connect({ url, token }) {
-  const info = await api('ping', {}, { url, token });
-  if (info.schema !== 2) throw new Error('Apps Scriptを更新して初期設定を実行してください');
-  checkedUrl = url;
-  // 別のシートにつなぎ替えた時は、手元の記録を全部送り直す
-  if (meta.url && meta.url !== url) await put([...records.values()].map((r) => ({ ...r, dirty: true })));
-  await setMeta({ url, token, cursor: 0, error: '' });
-  await sync();
-  return info;
+export async function api() {
+  throw Error('AI機能は現在未接続です。手入力で記録できます。');
 }
-export const ping = () => api('ping');
-export async function refetch() { await setMeta({ cursor: 0 }); return sync(); }
 
 export function scheduleSync() {
   notify('status');
   clearTimeout(timer);
-  timer = setTimeout(() => sync(), 1500);
+  timer = setTimeout(sync, 1500);
 }
 
 export function sync() {
-  if (!meta.url) return Promise.resolve();
-  if (syncing) { again = true; return syncing; }
-  syncing = run().finally(() => {
-    syncing = null;
-    notify('status');
-    if (again) { again = false; scheduleSync(); }
-  });
+  if (!meta.sheet || !G.active()) return Promise.resolve();
+  if (syncing) {
+    again = true;
+    return syncing;
+  }
+  const runLocked = () => (navigator.locks ? navigator.locks.request('kintore-log-sync', run) : run());
+  syncing = runLocked()
+    .catch(async (e) => {
+      await setMeta({
+        error:
+          e instanceof TypeError || e instanceof DOMException
+            ? '通信または保存に失敗しました。未送信の記録は端末に残ります。'
+            : e.message,
+      });
+    })
+    .finally(() => {
+      syncing = null;
+      notify('status');
+      if (again) {
+        again = false;
+        scheduleSync();
+      }
+    });
   notify('status');
   return syncing;
 }
 
 async function run() {
-  try {
-    let batch, changed = false;
-    do {
-      const url = meta.url;
-      if (checkedUrl !== url) {
-        const info = await ping();
-        if (url !== meta.url) return;
-        if (info.schema !== 2) throw new Error('Apps Scriptを更新して初期設定を実行してください');
-        checkedUrl = url;
-      }
-      batch = [...records.values()].filter((r) => r.dirty).slice(0, BATCH);
-      const sent = new Map(batch.map((r) => [r.key, r.updated_at]));
-      const res = await api('sync', { since: meta.cursor || 0, records: batch.map(({ key, dirty, ...r }) => r) });
-      if (meta.url !== url) return; // 通信中に接続先が変わった
-      const next = new Map();
-      for (const [key, at] of sent) {
-        const cur = records.get(key);
-        if (cur.updated_at === at) next.set(key, { ...cur, dirty: false }); // 送信中に直したものは未送信のまま
-      }
-      for (const r of res.records) {
-        const key = keyOf(r);
-        if (acceptRemote(next.get(key) || records.get(key))) next.set(key, { ...r, dirty: false });
-      }
-      if (next.size) { await put([...next.values()]); changed = true; }
-      await setMeta({ cursor: res.cursor, lastSync: Date.now(), error: '' });
-    } while (batch.length === BATCH);
-    if (changed) notify('data');
-  } catch (e) {
-    await setMeta({ error: e.message });
-  }
+  let more,
+    conflicts = 0;
+  do {
+    const rows = await wait(db.transaction('records').objectStore('records').getAll());
+    const batch = rows.filter((r) => r.dirty).slice(0, BATCH);
+    if (batch.some((r) => !r.op)) throw Error('古い画面を閉じてアプリを再読み込みしてください。');
+    const sent = new Set(batch.map((r) => r.op));
+    const latest = await exchange(meta.sheet, batch, G.request);
+    // 同期中に別タブで変更された行を守るため、同じトランザクションで再確認。
+    const tx = db.transaction('records', 'readwrite'),
+      store = tx.objectStore('records');
+    const current = new Map((await wait(store.getAll())).map((r) => [r.key, r]));
+    const changed = [];
+    for (const [key, r] of latest) {
+      const old = current.get(key);
+      if (old?.dirty && !sent.has(old.op)) continue;
+      if (old && !old.dirty && old.op === r.op) continue;
+      if (old?.dirty && old.op !== r.op && old.updated_at !== 1) conflicts++;
+      const next = { ...r, key, dirty: false };
+      store.put(next);
+      current.set(key, next);
+      changed.push(next);
+    }
+    await done(tx);
+    for (const r of changed) {
+      const local = records.get(r.key);
+      if (!local?.dirty || sent.has(local.op) || local.op === r.op) records.set(r.key, r);
+    }
+    more = batch.length === BATCH;
+    await setMeta({
+      lastSync: Date.now(),
+      error: conflicts
+        ? '競合した記録があります。最新の版を表示します。過去の版はシートで確認できます。'
+        : '',
+    });
+    if (changed.length) notify('data');
+  } while (more);
+}
+
+export async function backup() {
+  return { version: 1, records: await wait(db.transaction('records').objectStore('records').getAll()) };
 }

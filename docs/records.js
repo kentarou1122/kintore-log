@@ -73,7 +73,15 @@ function readRecords() {
     const i = liftIds.indexOf(row.exercise_id),
       v = row.seconds ?? row.reps;
     if (!Number.isFinite(v)) continue;
-    const rec = { id: row.id, date: row.date, time: row.time, i, v, n: row.set_no, order_ms: row.order_ms };
+    const rec = {
+      id: row.id,
+      date: row.date,
+      time: row.time,
+      i,
+      v,
+      n: row.set_no,
+      order_ms: row.order_ms,
+    };
     if (i < 0 || !row.sequence) {
       earlier.push(rec);
       continue;
@@ -219,7 +227,8 @@ function collectRecords() {
   }
   for (const [d, [weight, fat, steps]] of Object.entries(changes)) {
     const date = iso(+d);
-    if (weight != null || fat != null) add('body', (bodyKeys[d] ??= uuid()), { date, weight, body_fat: fat });
+    if (weight != null || fat != null)
+      add('body', (bodyKeys[d] ??= uuid()), { date, weight, body_fat: fat });
     if (steps != null) add('daily_activity', date, { date, steps });
   }
   for (const e of entries)
@@ -251,17 +260,25 @@ function syncLabel() {
   const s = DB.status(),
     msg =
       failure ||
-      (s.error
-        ? '同期エラー ・ 設定を確認'
-        : s.syncing
-          ? '同期中'
-          : s.connected
-            ? s.pending
-              ? '未同期 ' + s.pending + '件'
-              : '同期済み'
-            : 'この端末に保存');
+      (s.linked && !s.connected
+        ? '再認証待ち ・ 端末に保存'
+        : s.error
+          ? '同期エラー ・ 設定を確認'
+          : s.syncing
+            ? '同期中'
+            : s.connected
+              ? s.pending
+                ? '未同期 ' + s.pending + '件'
+                : '同期済み'
+              : 'この端末に保存');
   if (el('storageState')) el('storageState').textContent = msg;
-  if (el('syncDetails')) el('syncDetails').textContent = s.error || msg;
+  if (el('syncDetails')) {
+    el('syncDetails').textContent =
+      (s.error || msg) +
+      (s.pending ? ' ・ 送信待ち ' + s.pending + '件' : '') +
+      (s.lastSync ? ' ・ 最終同期 ' + new Date(s.lastSync).toLocaleString('ja-JP') : '');
+    if (!s.connected && el('cloudState')?.textContent === '接続中' && !googleBusy) render();
+  }
   el('saveAlert').textContent =
     failure || (refreshNeeded ? '同期した記録があります。再読み込みで反映します。' : '');
 }
@@ -270,13 +287,6 @@ function openDetails(name) {
     if (!failure) location.href = 'details.html#' + name;
   });
 }
-async function refreshAll() {
-  await writing;
-  if (failure) return;
-  await DB.sync();
-  if (!DB.status().error) location.reload();
-  else syncLabel();
-}
 async function boot() {
   [DB, Core] = await Promise.all([import('./store.js'), import('./core.js')]);
   await DB.open();
@@ -284,10 +294,20 @@ async function boot() {
     await Promise.race([DB.sync(), new Promise((ok) => setTimeout(ok, 1800))]);
   }
   readRecords();
-  page = 'home';
+  page = location.hash === '#settings' ? 'settings' : 'home';
   render();
   DB.onChange((kind) => {
-    if (kind === 'data' && remoteDifference()) refreshNeeded = true;
+    if (kind === 'data' && remoteDifference()) {
+      if (page === 'settings' && !session && !DB.pending()) {
+        logs.length = 0;
+        earlier.length = 0;
+        meals.length = 0;
+        entries.length = 0;
+        for (const obj of [bodyKeys, changes]) for (const k of Object.keys(obj)) delete obj[k];
+        readRecords();
+        render();
+      } else refreshNeeded = true;
+    }
     syncLabel();
   });
   window.addEventListener('online', () => DB.sync());
@@ -327,9 +347,12 @@ async function boot() {
 }
 function remoteDifference() {
   return (
+    ['workout_sets', 'body', 'meals', 'activities', 'preferences'].some((t) =>
+      DB.all(t).some((r) => !baseline.has(t + ':' + r.id)),
+    ) ||
     [...baseline.values()].some((r) => {
       const actual = DB.get(r.table, r.id);
-      if (!actual) return false;
+      if (!actual) return true;
       return Object.keys(r).some((k) => String(r[k] ?? '') !== String(actual[k] ?? ''));
     }) ||
     DB.all('daily_activity').some(
@@ -345,8 +368,8 @@ async function analyze() {
     alert('写真を選ぶか食べたものを入力してください。');
     return;
   }
-  if (!DB.status().connected) {
-    alert('設定からGoogleスプレッドシートに接続してください。メモや手入力は接続なしで使えます。');
+  if (!DB.status().ai) {
+    alert('AI解析は未接続です。メモや手入力は接続なしで使えます。');
     return;
   }
   if (
@@ -362,7 +385,8 @@ async function analyze() {
     if (request !== analysisRequest || page !== 'waiting') return;
     const r = await DB.api('analyzeMeal', { image, text: note });
     if (request !== analysisRequest || page !== 'waiting') return;
-    if (!r.items?.length) throw new Error(r.note || '食品を識別できませんでした。補足を入力してください。');
+    if (!r.items?.length)
+      throw new Error(r.note || '食品を識別できませんでした。補足を入力してください。');
     draft = r.items.map((a) => [
       a.name,
       Number(a.amount.match(/([\d.]+)\s*g/i)?.[1]) || 0,
@@ -397,28 +421,94 @@ function deleteMeal(k) {
     render();
   }
 }
+let googleBusy = false;
 function connectPanel() {
   const s = DB.status();
   return `<section class="settingsGroup service">
- <div><b>Googleスプレッドシート</b><small>${s.connected ? '接続済み' : '未接続'}</small></div>
+ <div><b>Googleスプレッドシート</b><small id="cloudState">${s.connected ? '接続中' : s.linked ? '再認証待ち' : '未接続'}</small></div>
  <p id="syncDetails" class="explain"></p>
- ${s.connected ? btn('同期して再読み込み', 'refreshAll()', 'soft') : ''}
- ${btn('接続コード・同期・栄養目標 ›', "openDetails('settings')", 'soft')}
- ${btn('過去の記録・編集・追加種目 ›', "openDetails('history')", 'soft')}
- <div><b>体重・体脂肪率</b><small>手入力</small></div><div><b>歩数</b><small>手入力・HC Webhook</small></div>
- <div><b>食事の解析・相談</b><small>Gemini（任意）</small></div>
- <p class="explain">Google連携は設定後に有効です。AIへ送る前に確認します。週報は端末内で集計し、通知は送りません。</p></section>`;
+ <p class="explain">記録は端末に保存します。認証中は自分の非公開シートに同期します。画面の再読み込みや認証期限後は再ログインが必要です。</p>
+ <p class="explain">編集・削除前の内容もシートの履歴に残ります。共有端末では利用しないでください。</p>
+ ${
+   s.connected
+     ? `${btn('今すぐ同期', 'syncGoogle()', 'soft')}${btn('この画面の同期を停止', 'pauseGoogle()', 'soft')}`
+     : `<section class="googleSetup">
+ ${s.linked ? '' : '<p>初回だけ、同じGoogle Cloudプロジェクトの設定を入力し、「筋トレログ」を選択します。</p><label>OAuth クライアントID<input id="clientId" autocapitalize="none" autocomplete="off" placeholder="末尾が .apps.googleusercontent.com"></label><label>Google Picker 用の制限付きキー<input id="pickerKey" type="password" autocomplete="off" placeholder="このキーは保存しません"></label>'}
+ <button class="btn" type="button" onclick="prepareGoogle(this)">Google連携を準備</button></section>`
+ }
+ ${btn('端末の記録を書き出す', 'exportRecords()', 'soft')}
+ ${btn('栄養目標・追加種目 ›', "openDetails('settings')", 'soft')}
+ ${btn('過去の記録・編集 ›', "openDetails('history')", 'soft')}
+ <p class="explain">AI解析と歩数の自動取得は未接続です。</p></section>`;
 }
+async function prepareGoogle(button) {
+  button.disabled = true;
+  try {
+    await DB.prepare();
+    button.textContent = 'Googleでログイン';
+    button.onclick = loginGoogle;
+  } catch (e) {
+    alert(e.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+async function loginGoogle() {
+  if (googleBusy) return;
+  googleBusy = true;
+  this.disabled = true;
+  try {
+    await DB.login(el('clientId')?.value || '', el('pickerKey')?.value || '');
+    if (page === 'settings') render();
+  } catch (e) {
+    alert(
+      e instanceof TypeError || e instanceof DOMException
+        ? '接続できません。通信と設定を確認し、再読み込みしてください。'
+        : e.message,
+    );
+  } finally {
+    this.disabled = false;
+    googleBusy = false;
+  }
+}
+async function syncGoogle() {
+  await writing;
+  if (!failure) await DB.sync();
+  if (page === 'settings') render();
+}
+function pauseGoogle() {
+  if (DB.status().syncing) return alert('同期の完了をお待ちください。');
+  DB.pause();
+  render();
+}
+async function exportRecords() {
+  await writing;
+  if (
+    failure ||
+    !confirm('削除履歴を含む記録を暗号化せずに保存します。自分専用の場所で保管してください。')
+  )
+    return;
+  const link = document.createElement('a');
+  link.download = 'kintore-' + iso(0) + '.json';
+  link.href = URL.createObjectURL(
+    new Blob([JSON.stringify(await DB.backup())], { type: 'application/json' }),
+  );
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+}
+
 let coachBusy = false;
 async function askGemini(weekly = false) {
   if (coachBusy) return;
-  const question = weekly ? 'この週の振り返りと、次の週に無理なく続けるための提案を一つ。' : chatDraft.trim();
+  const question = weekly
+    ? 'この週の振り返りと、次の週に無理なく続けるための提案を一つ。'
+    : chatDraft.trim();
   if (!question) {
     el('question')?.focus();
     return;
   }
-  if (!DB.status().connected) {
-    alert('AI相談には設定から接続が必要です。端末内の振り返りはそのまま利用できます。');
+  if (!DB.status().ai) {
+    alert('AI相談は未接続です。端末内の振り返りはそのまま利用できます。');
     return;
   }
   const [a, b] =
